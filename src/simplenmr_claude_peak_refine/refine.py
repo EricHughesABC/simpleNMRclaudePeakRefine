@@ -82,7 +82,7 @@ try:
 except ImportError:  # pragma: no cover
     linear_sum_assignment = None
 
-VERSION = "0.29"
+VERSION = "0.30"
 
 TYPE_NAMES = {0: "compound", 1: "artifact", 2: "impurity", 3: "solvent",
               4: "cs_ref", 5: "quant_ref"}
@@ -150,8 +150,12 @@ class Params:
     hc_expected_res: float = 2.0         # ... wider f1 tolerance (x f1 resolution) for expected direct/relay positions
     reclassify_ps: bool = True        # test Mnova solvent/impurity-typed pureshift peaks inside compound multiplets
     reclassify_hmbc: bool = True      # absorb impurity/artifact-typed HMBC lines that join compound clusters
-    dept_match_hz: float = 3.0        # DEPT-135 peak -> 13C carbon (or at least dept_match_pts DEPT points)
+    dept_match_hz: float = 10.0       # DEPT-135 peak -> 13C carbon, nearest one-to-one (or dept_match_pts DEPT points)
     dept_match_pts: float = 3.0
+    dept_add_min_frac: float = 0.3    # a DEPT peak with no 13C carbon becomes a carbon only if >= this x median matched DEPT peak
+    c13_min_snr: float = 6.0          # with a known noise level: 13C / DEPT compound peaks below this SNR are noise
+    c13_comp_max_frac: float = 0.5    # GSD component of a stronger line: at most this fraction of its intensity ...
+    c13_broad_factor: float = 3.0     # ... and either overlapping it, or this many times broader with the line inside it
 
 
 # --------------------------------------------------------------------------- #
@@ -203,6 +207,11 @@ class Spectrum:
     kind_fixed: int = 0   # picks whose 'kind' disagreed with the sign of the intensity
     nh_scale: int = 1     # 1H only: integrals found normalised to nh_scale x 1H
     excluded: dict = field(default_factory=dict)   # 13C only: peak key -> (type, reason)
+    noise: float = 0.0           # noise level on the peak-intensity scale (0 = unknown)
+    noise_source: str = ""
+
+    def snr(self, p) -> float | None:
+        return abs(p.intensity) / self.noise if self.noise > 0 else None
 
     def res_hz(self, dim: int = -1) -> float:
         """Approximate resolution limit 1/AQ in Hz."""
@@ -428,6 +437,8 @@ def load(path: str):
             load.errors.append(f"no spectrum labelled {req} - it is required")
     if load.errors:
         raise LabelError(load.errors, load.warnings)
+    for spec in spectra.values():
+        read_noise(spec)
     return doc, spectra
 
 
@@ -1523,6 +1534,66 @@ def solvent_carbon_evidence(sp, protons, f1, P, others=()):
     return None
 
 
+_SNR_RE = re.compile(r"SNR\s*[:=]\s*([0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)")
+
+
+def read_noise(spec: "Spectrum") -> None:
+    """Noise level of a spectrum, on the peak-intensity scale, from what Mnova gives for free:
+    1. a spectrum field 'noise' (or 'noiseRMS', 'noise_level') written by collectPeaks.qs;
+    2. otherwise peak annotations 'SNR: x' (Mnova can label peaks with their SNR): the noise is
+       the median of |intensity| / SNR over those peaks (one noise value per spectrum).
+    Sets spec.noise (0 if unknown) and spec.noise_source."""
+    for k in ("noise", "noiseRMS", "noise_level"):
+        v = spec.raw.get(k)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            spec.noise, spec.noise_source = v, f"spectrum field '{k}'"
+            return
+    r = []
+    for p in spec.peaks:
+        m = _SNR_RE.search(str(p.annotation or ""))
+        if m and float(m.group(1)) > 0 and p.intensity:
+            r.append(abs(p.intensity) / float(m.group(1)))
+    if len(r) >= 3:
+        spec.noise, spec.noise_source = st.median(r), f"'SNR:' annotations of {len(r)} peaks"
+
+
+def _threshold(spec, ref, P, label, rep):
+    """Noise threshold for 13C-type spectra: c13_min_snr x noise when the noise is known,
+    else c13_min_frac x the reference intensity (median of the strongest compound peaks)."""
+    if spec.noise > 0:
+        thr = P.c13_min_snr * spec.noise
+        rep.append(f"{label}: noise {spec.noise:.4g} (from {spec.noise_source}); threshold SNR {P.c13_min_snr:g} = "
+                   f"{thr:.3g} ({thr / ref:.1%} of the reference; the fraction rule would give {P.c13_min_frac * ref:.3g})")
+        return thr
+    return P.c13_min_frac * ref
+
+
+def _gsd_components(keep, sf, P, excluded, rep, label):
+    """Line-fit (GSD) components of a stronger line: a weaker peak (<= c13_comp_max_frac of the
+    line) that overlaps it (centres closer than half the summed widths) or is a broad hump under
+    it (>= c13_broad_factor x broader, the line inside its width).  Returns the kept peaks."""
+    out = sorted(keep, key=lambda p: -abs(p.intensity))
+    comp = []
+    for i, p in enumerate(out):
+        for q in out[:i]:
+            if q in comp or abs(p.intensity) > P.c13_comp_max_frac * abs(q.intensity):
+                continue
+            d = abs(p.d1 - q.d1) * sf
+            wp, wq = p.width1 * sf, q.width1 * sf
+            if d <= 0.5 * (wp + wq) or (wp >= P.c13_broad_factor * wq and d <= wp):
+                comp.append(p)
+                why = (f"line-fit component of the line at {q.d1:.4f} ({d:.1f} Hz, width {wp:.1f} Hz vs {wq:.1f} Hz, "
+                       f"{abs(p.intensity) / abs(q.intensity):.0%})")
+                excluded[p.key] = (ARTIFACT, why)
+                rep.append(f"{label}: {p.d1:.4f} is a " + why)
+                break
+    return [p for p in keep if p not in comp]
+
+
 def build_carbons(sp, P: "Params" = None, rep: list | None = None, protons=None, exclude_c=None):
     c13 = sp.get(C13_1D)
     if c13 is None:
@@ -1561,7 +1632,7 @@ def build_carbons(sp, P: "Params" = None, rep: list | None = None, protons=None,
     top = sorted((abs(p.intensity) for p in cmp), reverse=True)[:max(1, P.c13_ref_n)]
     ref = st.median(top)
     c13.ref = ref
-    thr = P.c13_min_frac * ref
+    thr = _threshold(c13, ref, P, "13C", rep)
     keep = [p for p in cmp if abs(p.intensity) >= thr]
     drop = [p for p in cmp if abs(p.intensity) < thr]
     for p in drop:
@@ -1578,7 +1649,7 @@ def build_carbons(sp, P: "Params" = None, rep: list | None = None, protons=None,
         rep.append(f"13C: {len(drop)} weak compound-typed peaks ignored "
                    f"(13C-13C satellites / noise): " + ", ".join(notes))
     # gap check: warn if the kept/dropped boundary is not a clear gap
-    if drop:
+    if drop and c13.noise <= 0:             # with a known noise level the threshold is not a guess
         strongest_drop = max(abs(p.intensity) for p in drop)
         if weakest < 5 * strongest_drop:
             rep.append(f"13C WARNING: weakest kept peak only {weakest / strongest_drop:.1f}x the strongest "
@@ -1603,7 +1674,7 @@ def build_carbons(sp, P: "Params" = None, rep: list | None = None, protons=None,
         rep.append(f"13C: {', '.join(f'{p.d1:.4f}' for p in sorted(cl, key=lambda p: -p.d1))} merged into "
                    f"{c.d1:.4f} (span {(max(p.d1 for p in cl) - min(p.d1 for p in cl)) * sf:.1f} Hz - "
                    f"one carbon split by the line fit)")
-    keep = merged_c
+    keep = _gsd_components(merged_c, sf, P, c13.excluded, rep, "13C")
     if exclude_c:                     # impurity carbons found after a first HSQC/HMBC pass
         for p in [p for p in keep if p.key in exclude_c]:
             c13.excluded[p.key] = (IMPURITY, exclude_c[p.key])
@@ -1628,6 +1699,9 @@ def build_carbons(sp, P: "Params" = None, rep: list | None = None, protons=None,
                        f"of the weakest other carbon, no 2D support) treated as impurity: "
                        + ", ".join(f"{p.d1:.3f}" for p in sorted(excl, key=lambda p: -p.d1)))
     keep = sorted(keep, key=lambda p: -p.d1)
+    if c13.noise > 0 and keep:
+        w = min(keep, key=lambda p: abs(p.intensity))
+        rep.append(f"13C: weakest carbon {w.d1:.3f} at SNR {c13.snr(w):.0f}")
     out = [Carbon(f"C{i + 1}", p.d1) for i, p in enumerate(keep)]
     for c, p in zip(out, keep):
         c.peak_key = p.key
@@ -1644,7 +1718,8 @@ def dept_peaks(sp, P: Params):
         return []
     top = sorted((abs(p.intensity) for p in dp.compound()), reverse=True)[:max(1, P.c13_ref_n)]
     dp.ref = st.median(top)
-    return sorted((p for p in dp.compound() if abs(p.intensity) >= P.c13_min_frac * dp.ref),
+    thr = P.c13_min_snr * dp.noise if dp.noise > 0 else P.c13_min_frac * dp.ref
+    return sorted((p for p in dp.compound() if abs(p.intensity) >= thr),
                   key=lambda p: -abs(p.intensity))
 
 
@@ -1760,15 +1835,41 @@ def add_dept_carbons(sp, carbons, P: Params, rep: list):
     tol = max(P.dept_match_hz, P.dept_match_pts * dp.pt_hz()) / sfC
     has_c13 = C13_1D in sp
     offs, added, snapped = [], [], []
+    if dp.noise > 0:
+        rep.append(f"DEPT-135: noise {dp.noise:.4g} (from {dp.noise_source}); threshold SNR {P.c13_min_snr:g}")
+    pre = {}                                        # DEPT peak key -> 13C carbon, nearest pairs first (one-to-one)
+    if has_c13:
+        pairs = sorted(((abs(c.delta - p.d1), p.key, c.id) for p in dps for c in carbons
+                        if c.source == "C13" and abs(c.delta - p.d1) <= tol))
+        used_p, used_c = set(), set()
+        cmap = {c.id: c for c in carbons}
+        for _, pk_, cid in pairs:
+            if pk_ in used_p or cid in used_c:
+                continue
+            pre[pk_] = cmap[cid]
+            used_p.add(pk_); used_c.add(cid)
     for p in dps:                                   # strongest first
         sign = "CH2" if p.intensity < 0 else "CH/CH3"
         if has_c13:
-            c = min((c for c in carbons if c.source == "C13"), key=lambda c: abs(c.delta - p.d1), default=None)
+            c = pre.get(p.key) or min((c for c in carbons if c.source == "C13"), key=lambda c: abs(c.delta - p.d1),
+                                      default=None)
             ok = c is not None and abs(c.delta - p.d1) <= tol
         else:                                       # carbons from HSQC f1: the DEPT gives the position
             c = min((c for c in carbons if c.source in (HSQC, DEPT135)), key=lambda c: abs(c.delta - p.d1),
                     default=None)
             ok = c is not None and abs(c.delta - p.d1) <= tolC_hs
+        if ok and c.dept_key is None and has_c13 and hs is not None:
+            # a protonated compound carbon always has an HSQC cross-peak: a weak DEPT peak on a
+            # carbon with none is not a CH/CH2/CH3 (quaternary breakthrough, impurity CH2 under a
+            # compound carbon...) - abscisic acid 149.81 (+, 7%) and 29.14 (-, impurity)
+            med = st.median([abs(q.intensity) for q in dps if q.key in pre] or [abs(p.intensity)])
+            if (abs(p.intensity) < P.dept_add_min_frac * med
+                    and not any(abs(q.d1 - p.d1) <= tolC_hs for q in hs.compound())):
+                dp.excluded[p.key] = (ARTIFACT, f"weak DEPT peak ({abs(p.intensity) / med:.0%} of the median matched DEPT "
+                                                f"peak) on {c.delta:.4f}, which has no HSQC cross-peak - not protonated")
+                rep.append(f"DEPT-135: {p.d1:.4f} ({sign}, {abs(p.intensity) / med:.0%}) on the carbon {c.delta:.4f} "
+                           f"with no HSQC cross-peak - not used (quaternary breakthrough / impurity)")
+                continue
         if ok and c.dept_key is None:
             if has_c13:
                 offs.append((p.d1 - c.delta) * sfC)
@@ -1798,6 +1899,11 @@ def add_dept_carbons(sp, carbons, P: Params, rep: list):
             dp.excluded[p.key] = (ARTIFACT, f"within the HSQC f1 tolerance ({tolC_hs * sfC:.0f} Hz) of the carbon "
                                             f"at {near.delta:.4f}, {(p.d1 - near.delta) * sfC:+.1f} Hz - split line?")
             continue
+        matched_i = [abs(q.intensity) for q in dps if q.key in pre] or [abs(q.intensity) for q in dps]
+        if has_c13 and abs(p.intensity) < P.dept_add_min_frac * st.median(matched_i):
+            dp.excluded[p.key] = (ARTIFACT, f"weak DEPT peak ({abs(p.intensity) / st.median(matched_i):.0%} of the median "
+                                            f"matched DEPT peak) with no 13C carbon - not added as a carbon")
+            continue
         if hs is None or not any(abs(q.d1 - p.d1) <= tolC_hs for q in hs.compound()):
             dp.excluded[p.key] = (IMPURITY, "no HSQC cross-peak at this carbon")
             rep.append(f"DEPT-135: {p.d1:.4f} ({sign}) has no 13C carbon and no HSQC cross-peak - not used")
@@ -1809,8 +1915,14 @@ def add_dept_carbons(sp, carbons, P: Params, rep: list):
     for i, c in enumerate(carbons):
         c.id = f"C{i + 1}"
     if offs:
-        rep.append(f"DEPT-135: {len(offs)} DEPT peaks on 13C carbons (match {tol * sfC:.1f} Hz), "
+        rep.append(f"DEPT-135: {len(offs)} DEPT peaks on 13C carbons (match {tol * sfC:.1f} Hz, nearest one-to-one), "
                    f"median DEPT - 13C {st.median(offs):+.2f} Hz")
+    far = [c for c in carbons if c.dept_key and c.source == "C13" and dp is not None]
+    far = [(c, (next(q.d1 for q in dp.peaks if q.key == c.dept_key) - c.delta) * sfC) for c in far]
+    far = [(c, o) for c, o in far if abs(o) > 3.0]
+    if far:
+        rep.append("DEPT-135: DEPT and 13C differ by more than 3 Hz (check referencing / sample change): " +
+                   ", ".join(f"{c.delta:.3f} {o:+.1f} Hz" for c, o in far))
     if snapped:
         rep.append(f"DEPT-135: no 13C 1D - {len(snapped)} HSQC-f1 carbons moved to their DEPT positions: "
                    + ", ".join(snapped))

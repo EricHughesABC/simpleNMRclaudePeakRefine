@@ -1,6 +1,6 @@
 # simpleNMRclaudePeakRefine: how peak positions are refined and harmonised
 
-Automatic peak-picking refinement for Mnova exports used by simpleNMR. Program version 0.29, November 2026. Also available as [refinement_logic.pdf](refinement_logic.pdf) (written for 0.25; the tolerance note in section 2 is new in 0.28, the DEPT-135 notes are new in 0.29).
+Automatic peak-picking refinement for Mnova exports used by simpleNMR. Program version 0.29, November 2026. Also available as [refinement_logic.pdf](refinement_logic.pdf) (written for 0.25; the tolerance note in section 2 is new in 0.28, the DEPT-135 notes are new in 0.29, noise/SNR and GSD components in 0.30).
 
 > The program never trusts a single spectrum. From all the available evidence it builds one list of proton shifts and one list of carbon shifts. It then rewrites every spectrum so that its peaks sit exactly on those lists. Each shift is decided once, and every spectrum is made to agree with it.
 
@@ -23,9 +23,14 @@ The proton window used to give an HSQC (or other H-C 2D) pick to a proton when t
 
 **Without a 13C 1D spectrum:** protonated carbons come from the HSQC f1 positions (moved to the DEPT-135 positions when a DEPT-135 is supplied). Quaternary carbons come from HMBC f1 rows, but only when a row has at least two HMBC picks.
 
+**Noise level (v0.30):** read from a spectrum field `noise` (or `noiseRMS`, `noise_level`) when `collectPeaks.qs` writes one, otherwise from peak annotations `SNR: x` (Mnova can label peaks with their SNR; noise = median of |intensity| / SNR). With a noise level, the 13C and DEPT-135 thresholds are SNR 6 (`c13_min_snr`) instead of 2% of the reference, and the report gives the weakest carbon's SNR. Without one, the 2% rule stays.
+
+**GSD line-fit components (v0.30):** Mnova's GSD fits a line with several components. A weaker component (at most 50% of the line) that overlaps the line (centres closer than half the summed widths), or a broad hump under it (at least 3× broader, the line within its width), is part of that line, not a carbon. Menthyl anthranilate: 167.678 (5 Hz wide, under 167.696) and 74.186 (15 Hz wide, under 74.132).
+
 **DEPT-135 (v0.29):**
-- DEPT picks above the same threshold as the 13C are matched to the 13C carbons (within 3 Hz or 3 DEPT points). Each carbon takes the sign of its strongest DEPT peak: negative = CH₂, positive = CH or CH₃. Further picks on the same carbon are line-fit splits.
-- A DEPT peak with no 13C carbon becomes a carbon when an HSQC pick confirms it and no carbon lies within the HSQC f1 tolerance. The 13C pick sometimes misses protonated carbons: in the menthyl anthranilate export 116.85, 116.44 and 74.14 came only from the DEPT. Such carbons are added to the written 13C list, and the report asks for them to be checked.
+- DEPT picks above the same threshold as the 13C are matched to the 13C carbons one-to-one, nearest pairs first, within 10 Hz (or 3 DEPT points); offsets above 3 Hz are reported (menthyl: the two CH next to NH₂ differ by 6–9 Hz between the 13C and the DEPT). Each carbon takes the sign of its strongest DEPT peak: negative = CH₂, positive = CH or CH₃. Further picks on the same carbon are line-fit splits.
+- A weak DEPT peak (below 30% of the median matched DEPT peak) on a 13C carbon with no HSQC cross-peak is not used: a protonated compound carbon always has an HSQC peak (abscisic acid: +7% on the quaternary 149.81, impurity CH2 29.14).
+- A DEPT peak with no 13C carbon becomes a carbon when it has at least 30% of the median matched DEPT peak, an HSQC pick confirms it and no carbon lies within the HSQC f1 tolerance. The 13C pick sometimes misses protonated carbons: in the menthyl anthranilate export 116.85, 116.44 and 74.14 came only from the DEPT. Such carbons are added to the written 13C list, and the report asks for them to be checked.
 - **Non-edited HSQC** (no negative compound picks) with a DEPT-135: each HSQC pick takes the sign of the nearest DEPT peak within the HSQC f1 tolerance. The HSQC rules (a CH₂ carbon carries up to two protons, a CH or CH₃ carbon one) then work as for an edited HSQC. The written HSQC peaks keep their measured sign; the CH₂ peaks are noted "CH2 from DEPT-135".
 - **Edited HSQC** with a DEPT-135: the HSQC sign is used, and the DEPT is a cross-check. Disagreements, and protonated carbons without a DEPT peak, are reported.
 - A non-edited HSQC without a DEPT-135 gives a warning: CH₂ carbons cannot be recognised, so the second proton of a diastereotopic CH₂ is typed artifact.
